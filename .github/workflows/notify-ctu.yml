@@ -1,0 +1,24 @@
+name: Notify CTU of proxy updates
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch CTU deployment
+        env:
+          CTU_DISPATCH_TOKEN: ${{ secrets.CTU_DISPATCH_TOKEN }}
+        run: |
+          test -n "$CTU_DISPATCH_TOKEN" || { echo "Missing CTU_DISPATCH_TOKEN"; exit 1; }
+          curl --fail-with-body --silent --show-error \
+            -X POST \
+            -H "Authorization: Bearer $CTU_DISPATCH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -d '{"event_type":"proxy_updated"}' \
+            https://api.github.com/repos/phanminhtai23/ctu-chatbot/dispatches
