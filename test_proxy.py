@@ -118,7 +118,7 @@ def test_real_gemini_decision_uses_decisions_api_and_rotates_its_keys(env, caplo
         record.levelno == logging.INFO
         and record.getMessage() == (
             "route=POST /gemini/decision keys=2 models=gemini-decision-1 "
-            "default=gemini-decision-1 rpm_per_key=200 rpd_per_project=10000"
+            "default=gemini-decision-1 rpm_per_key=200 rpd_per_project=10000 total_rpm=400 total_rpd=20000"
         )
         for record in caplog.records
     )
@@ -224,7 +224,7 @@ def test_docs_follow_environment(env, status):
         assert client.get("/docs").status_code == status
 
 
-def test_stream_leases_key_until_response_finishes():
+def test_one_key_serves_a_new_request_while_a_stream_is_open():
     opened, finish = Event(), Event()
     result = []
 
@@ -244,7 +244,7 @@ def test_stream_leases_key_until_response_finishes():
         worker.start()
         try:
             assert opened.wait(5)
-            assert client.post("/gemini", headers=AUTH, json={"prompt": "busy"}).status_code == 429
+            assert client.post("/gemini", headers=AUTH, json={"prompt": "shared"}).status_code == 200
         finally:
             finish.set()
             worker.join(timeout=5)
@@ -252,9 +252,7 @@ def test_stream_leases_key_until_response_finishes():
         assert client.post("/gemini", headers=AUTH, json={"prompt": "ready"}).status_code == 200
 
 
-def test_disconnect_releases_the_stream_lease_before_first_byte():
-    queue = GeminiKeyQueue(("test-slot",), rpm=0)
-    idx, _ = queue.take(set())
+def test_disconnect_closes_the_upstream_stream_before_first_byte():
     response = httpx.Response(200, content=b"data: {}\n\n")
 
     async def disconnected():
@@ -262,10 +260,10 @@ def test_disconnect_releases_the_stream_lease_before_first_byte():
             raise OSError("connection closed")
 
         with pytest.raises(ClientDisconnect):
-            await UpstreamStream(response, queue, idx)({"type": "http", "asgi": {"spec_version": "2.4"}}, None, send)
+            await UpstreamStream(response)({"type": "http", "asgi": {"spec_version": "2.4"}}, None, send)
 
     anyio.run(disconnected)
-    assert queue.take(set()) == (idx, "test-slot")
+    assert response.is_closed
 
 
 def test_rolling_minute_and_round_robin():
@@ -273,9 +271,22 @@ def test_rolling_minute_and_round_robin():
     queue = GeminiKeyQueue(("a", "b"), rpm=2, clock=lambda: now)
     for idx, key in [(0, "a"), (1, "b"), (0, "a"), (1, "b")]:
         assert queue.take(set()) == (idx, key)
-        queue.release(idx)
         now += 5
     assert queue.take(set()) is None
     assert queue.seconds_until_available() == 40
     now = 60
+    assert queue.take(set()) == (0, "a")
+
+
+def test_key_is_shared_by_parallel_requests_and_only_rested_after_rejection():
+    now = 0
+    queue = GeminiKeyQueue(("a", "b"), rpm=0, clock=lambda: now)
+    # Không trả key mà vẫn lấy tiếp được: mỗi key chạy nhiều request cùng lúc, xoay vòng a, b, a, b.
+    assert [queue.take(set())[1] for _ in range(4)] == ["a", "b", "a", "b"]
+    queue.cool_down(0, 30)
+    assert [queue.take(set())[1] for _ in range(2)] == ["b", "b"]
+    assert queue.take({1}) is None
+    queue.cool_down(1, 10)
+    assert queue.take(set()) is None and queue.seconds_until_available() == 10
+    now = 30
     assert queue.take(set()) == (0, "a")

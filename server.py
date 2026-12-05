@@ -147,26 +147,19 @@ async def close_response(response: httpx.Response) -> None:
 
 
 class UpstreamStream(StreamingResponse):
-    def __init__(
-        self, response: httpx.Response, queue: GeminiKeyQueue, idx: int, *, body: AsyncIterator[bytes] | None = None,
-    ):
+    def __init__(self, response: httpx.Response, *, body: AsyncIterator[bytes] | None = None):
         super().__init__(
             response.aiter_bytes() if body is None else body,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
         self.upstream = response
-        self.queue = queue
-        self.idx = idx
 
     async def __call__(self, scope, receive, send) -> None:
         try:
             await super().__call__(scope, receive, send)
         finally:
-            try:
-                await close_response(self.upstream)
-            finally:
-                self.queue.release(self.idx)
+            await close_response(self.upstream)
 
 
 async def forward(
@@ -212,7 +205,7 @@ async def forward(
             upstream_status = response.status_code
             if response.is_success and stream:
                 body = signatures.observe_stream(response, scope) if signatures is not None else None
-                result = UpstreamStream(response, queue, idx, body=body)
+                result = UpstreamStream(response, body=body)
                 handed_off = True
                 return result
             await response.aread()
@@ -250,12 +243,10 @@ async def forward(
         except httpx.HTTPError:
             return fail(502, "UPSTREAM_FAILURE", "Could not communicate with Gemini.")
         finally:
-            if not handed_off:
-                try:
-                    if response is not None:
-                        await close_response(response)
-                finally:
-                    queue.release(idx, cooldown)
+            if cooldown:
+                queue.cool_down(idx, cooldown)
+            if not handed_off and response is not None:
+                await close_response(response)
             if config.env == "dev":
                 logger.info("route=%s model=%s operation=%s slot=%d upstream_status=%s elapsed_ms=%.1f",
                             route.path, model, operation, idx + 1, upstream_status, (perf_counter() - started) * 1000)
@@ -394,9 +385,12 @@ def create_app(config: Config | None = None, *, transport: httpx.AsyncBaseTransp
         logger.info("LLM proxy env=%s host=%s port=%d model_routes=%d", config.env, config.host, config.port, len(config.routes))
         logger.info("OpenAI compatibility base_path=/v1")
         for route in config.routes:
+            # Tổng = số key × hạn mức mỗi key, cho mỗi model của route; 0 nghĩa là proxy không đặt trần.
+            total = lambda per_key: per_key * len(route.keys) if per_key else "off"  # noqa: E731
             logger.info(
-                "route=POST %s keys=%d models=%s default=%s rpm_per_key=%d rpd_per_project=%d",
+                "route=POST %s keys=%d models=%s default=%s rpm_per_key=%d rpd_per_project=%d total_rpm=%s total_rpd=%s",
                 route.path, len(route.keys), ",".join(route.models), route.models[0], route.rpm, route.rpd,
+                total(route.rpm), total(route.rpd),
             )
             if route.upstream_model:
                 logger.info("route=%s model=%s upstream_model=%s", route.path, route.models[0], route.upstream_model)

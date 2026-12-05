@@ -30,9 +30,9 @@ Server mặc định chạy tại `http://127.0.0.1:8001`. `GET /health` trả `
 | `<NHÓM>_QUOTA_RPD_PER_PROJECT` | Mức quota ngày dùng cho ước tính trên dashboard. Mặc định 500 cho sinh nội dung và 0 cho embedding. |
 | `UPSTREAM_TIMEOUT_SECONDS`, `QUOTA_COOLDOWN_SECONDS` | Timeout HTTP tới Google và thời gian nghỉ mặc định khi nhận 429. Mặc định 180 và 60 giây. |
 
-Biến môi trường của tiến trình được ưu tiên hơn `.env`. Proxy lấy model đầu tiên của route làm mặc định. Key trống bị bỏ qua, key trùng chỉ xuất hiện một lần, và key có hậu tố số được xếp theo thứ tự số. Ở cả `dev` và `prod`, log khởi động mức INFO ghi tổng số route và hiển thị model, model mặc định, số key, RPM và RPD của từng route. Log dùng số thứ tự slot và trạng thái HTTP. Giá trị key, nội dung prompt và phản hồi không được ghi log.
+Biến môi trường của tiến trình được ưu tiên hơn `.env`. Proxy lấy model đầu tiên của route làm mặc định. Key trống bị bỏ qua, key trùng chỉ xuất hiện một lần, và key có hậu tố số được xếp theo thứ tự số. Ở cả `dev` và `prod`, log khởi động mức INFO ghi tổng số route và hiển thị model, model mặc định, số key, RPM và RPD của từng route, cùng tổng `total_rpm` và `total_rpd` (số key × hạn mức mỗi key; `off` khi không đặt trần). Log dùng số thứ tự slot và trạng thái HTTP. Giá trị key, nội dung prompt và phản hồi không được ghi log.
 
-Khi một key bị Google trả 429 hoặc từ chối, proxy cho slot đó nghỉ rồi thử slot kế tiếp. Khi mọi slot đang bận hoặc nghỉ, proxy trả `429` kèm `Retry-After` tính bằng giây. Quota Google áp dụng theo project, nên nhiều key thuộc cùng một project vẫn chia sẻ hạn mức. Hàng đợi nằm trong bộ nhớ của một tiến trình. Chạy một worker cho mỗi bộ key để giữ vòng quay và cửa sổ quota nhất quán.
+Proxy xoay vòng key: mỗi request lấy slot đầu hàng rồi đưa slot đó xuống cuối hàng ngay, nên một slot có thể phục vụ nhiều request cùng lúc. Slot chỉ bị bỏ qua khi đã gửi đủ RPM trong 60 giây gần nhất hoặc đang nghỉ. Khi một key bị Google trả 429 hoặc từ chối, proxy cho slot đó nghỉ rồi thử slot kế tiếp. Các request đang chạy trên slot đó không bị ngắt. Khi mọi slot đã chạm RPM hoặc đang nghỉ, proxy trả `429` kèm `Retry-After` tính bằng giây. Quota Google áp dụng theo project, nên nhiều key thuộc cùng một project vẫn chia sẻ hạn mức. Hàng đợi nằm trong bộ nhớ của một tiến trình. Chạy một worker cho mỗi bộ key để giữ vòng quay và cửa sổ quota nhất quán.
 
 ## API tương thích OpenAI
 
@@ -177,7 +177,7 @@ Gửi `response_json_schema` cho JSON Schema hoặc `response_schema` cho schema
 }
 ```
 
-Khi stream, ghép các phần `text` theo thứ tự trước khi phân tích JSON. Nếu kết nối Google ngắt sau khi stream bắt đầu, stream hiện tại kết thúc và proxy trả slot về hàng đợi.
+Khi stream, ghép các phần `text` theo thứ tự trước khi phân tích JSON. Nếu kết nối Google ngắt sau khi stream bắt đầu, stream hiện tại kết thúc và proxy đóng kết nối tới Google.
 
 ### Embedding
 
@@ -246,7 +246,7 @@ Proxy nhận `POST {route}/{version}/models/{model}:{operation}`. Route sinh n�
 | `400` / `422` | Gemini từ chối yêu cầu hoặc JSON gửi lên proxy sai định dạng. |
 | `401` | Thiếu token hoặc token sai. |
 | `404` | Route hoặc model không được cấu hình, hoặc thao tác SDK không được hỗ trợ. |
-| `429` | Mọi slot key của model đang bận hoặc nghỉ. Dùng header `Retry-After` để lên lịch thử lại. |
+| `429` | Mọi slot key của model đã chạm RPM hoặc đang nghỉ. Dùng header `Retry-After` để lên lịch thử lại. |
 | `502` / `504` | Lỗi kết nối, lỗi phía Google hoặc hết thời gian chờ. |
 
 Các lỗi của proxy dùng dạng `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"...","details":[...]}}`. Lỗi 429 có thêm `RetryInfo` trong `details`.
